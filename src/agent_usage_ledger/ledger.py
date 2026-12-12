@@ -84,7 +84,8 @@ def parse_ts(value) -> datetime | None:
     if isinstance(value, datetime):
         dt = value
     elif isinstance(value, int | float) or (isinstance(value, str)
-                                            and value.strip().replace(".", "", 1).isdigit()):
+                                            and value.strip().replace(".", "", 1).isdigit()
+                                            and len(value.strip()) != 8):  # 8: YYYYMMDD
         n = float(value)
         if not math.isfinite(n):
             return None

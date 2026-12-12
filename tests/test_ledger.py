@@ -73,6 +73,7 @@ def test_cost_basis_rules():
     (1772445600, datetime(2026, 3, 2, 10, tzinfo=UTC)),
     (1772445600000, datetime(2026, 3, 2, 10, tzinfo=UTC)),
     ("1772445600", datetime(2026, 3, 2, 10, tzinfo=UTC)),
+    ("20260302", datetime(2026, 3, 2, tzinfo=UTC)),          # a compact date, not epoch
 ])
 def test_parse_ts_forms(value, expected):
     assert parse_ts(value) == expected

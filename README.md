@@ -184,6 +184,8 @@ fixtures:
 - `csv`: a header with ledger field names, plus common aliases (`timestamp`, `tokens_in`,
   `cost_usd`, ...). Lines without a `row_id` get a stable hash of their content (with
   `#2`, `#3` for identical lines in the same file), so re-importing a file adds nothing.
+  A line whose content changed is a new row, so give exports that get corrected later an
+  `id` column.
 
 ### Sync
 
