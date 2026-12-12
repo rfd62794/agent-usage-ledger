@@ -1,0 +1,5 @@
+{"id":"gen-0001","model":"vendor/example-chat","provider":"UpstreamCo","created":1772445600,"usage":{"prompt_tokens":1000,"completion_tokens":200,"total_tokens":1200,"prompt_tokens_details":{"cached_tokens":600},"cost":0.0042}}
+{"id":"gen-0002","model":"vendor/example-chat","created":1772449200,"usage":{"prompt_tokens":50,"completion_tokens":10,"cost":"0.0001"}}
+{"id":"resp_0003","model":"example-reasoner","created_at":1,"ts":"2026-03-02T12:30:00Z","usage":{"input_tokens":400,"output_tokens":900,"input_tokens_details":{"cached_tokens":100}}}
+{"id":"gen-0004","model":"vendor/example-chat","usage":{"prompt_tokens":5,"completion_tokens":5}}
+{"id":"gen-0005","model":"vendor/example-chat","created":1772452800}

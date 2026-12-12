@@ -1,0 +1,4 @@
+timestamp,agent,kind,model,provider,tokens_in,tokens_out,cache_read,cost_usd,job,minutes
+2026-03-02T09:00:00Z,builder-1,session,example-large-1,vendor,"1,000",200,50,0.50,parser,12.5
+2026-03-02T09:30:00Z,verifier-a,session,example-small-1,vendor,300,-5,,,parser,
+not-a-time,builder-1,session,example-large-1,vendor,1,1,1,1,parser,1
