@@ -31,15 +31,16 @@ This installs the `usage-ledger` command and the `agent_usage_ledger` Python pac
 
 ## 60-second quickstart
 
-This runs entirely in `/tmp`, using a local bare repo as the "shared" remote. In real use
-the remote is any git URL every machine can push to.
+This runs entirely in a fresh temporary directory, using a local bare repo as the
+"shared" remote. In real use the remote is any git URL every machine can push to.
 
 ```sh
-git init -q --bare /tmp/usage-demo.git
+demo=$(mktemp -d)
+git init -q --bare "$demo/shared.git"
 
 # Machine A
-export USAGE_LEDGER_HOME=/tmp/usage-demo-a
-usage-ledger init --install machine-a --remote /tmp/usage-demo.git
+export USAGE_LEDGER_HOME="$demo/machine-a"
+usage-ledger init --install machine-a --remote "$demo/shared.git"
 usage-ledger record --ts 2026-03-02T10:05:00Z --agent builder-1 --kind session --session s1 \
     --job parser --provider vendor --model example-large \
     --input-tokens 12000 --output-tokens 3000 --cost 0.21
@@ -50,8 +51,8 @@ usage-ledger moment --ts 2026-03-02T10:50:00Z --kind pr_open --job parser --ref 
 usage-ledger publish
 
 # Machine B
-export USAGE_LEDGER_HOME=/tmp/usage-demo-b
-usage-ledger init --install machine-b --remote /tmp/usage-demo.git
+export USAGE_LEDGER_HOME="$demo/machine-b"
+usage-ledger init --install machine-b --remote "$demo/shared.git"
 usage-ledger record --ts 2026-03-02T11:30:00Z --agent verifier-a --job parser \
     --provider vendor --model example-large --input-tokens 9000 --output-tokens 800 --cost 0.09
 usage-ledger publish
@@ -63,12 +64,14 @@ usage-ledger rollup --by install,agent,model --since 2026-03-02 --until 2026-03-
 
 # Check a prepaid balance against the ledger
 printf 'ts,remaining\n2026-03-02T09:00:00Z,25.00\n2026-03-02T13:00:00Z,24.55\n' \
-    > /tmp/usage-demo-readings.csv
-usage-ledger reconcile /tmp/usage-demo-readings.csv --provider vendor
+    > "$demo/readings.csv"
+usage-ledger reconcile "$demo/readings.csv" --provider vendor
 ```
 
 The balance dropped $0.45 in that window while the ledger explains $0.35, so $0.10 of
-usage was not recorded. In normal use `--since 24h`, `7d` or `30m` work too, and readings
+usage was not recorded. Each `record` without `--row-id` gets a fresh random id, so
+running the same `record` line twice records it twice; pass `--row-id` when a script
+may repeat itself. In normal use `--since 24h`, `7d` or `30m` work too, and readings
 can also be recorded as moments: `usage-ledger moment --kind balance_reading --value 24.55`.
 
 Importing from real sources:
@@ -127,7 +130,11 @@ such as `api_key` or `authorization`.
   missing parents end the walk safely.
 - **Rollup** groups by any tuple of fields (plus `day` and `root`) within `[since, until)`,
   and keeps a split by `cost_basis`, because a billed dollar and a subscription estimate
-  are not the same money. Rows with no cost are counted as `unpriced`, never as zero.
+  are not the same money. Rows with no cost are counted as `unpriced`, never as zero, and
+  a group where no row has a cost shows its cost as unknown (`-` in the table, `null` in
+  `--json`). The first point of a cumulative series counts with its whole value, so
+  totals over all time match the last reading; start recording early if `--since`
+  windows matter to you.
 - **Reconcile** takes balance readings over time. For each pair of consecutive readings it
   reports the drop, what the ledger says was spent in the same window, the gap, and the
   burn rate per hour, plus the work moments inside the window. A rising balance is
@@ -164,21 +171,33 @@ All adapters are pure functions over text you have already read, tested with syn
 fixtures:
 
 - `claude-code`: Claude Code transcript JSONL. Each assistant message's `usage` block
-  becomes a row. The same message written several times (once per content block) counts
-  once. Sidechain or `agentId` lines become `subagent` rows under the main session.
-  `costUSD` is kept as a reported cost when a transcript carries it.
-- `openai`: response objects with a `usage` object, in Chat Completions or Responses shape,
-  including the `usage.cost` that OpenRouter reports and cached-token details.
-  `prompt_tokens` includes cached tokens there, so they are subtracted from `input_tokens`.
+  becomes a row keyed by its `message.id`, so the same message written several times
+  (once per content block, or copied into a resumed session's file) counts once.
+  Sidechain or `agentId` lines become `subagent` rows under the main session. `costUSD`
+  is kept as a reported cost when a transcript carries it.
+- `openai`: response objects with a `usage` object, in Chat Completions or Responses shape
+  (including a streamed `response.completed` event), with the `usage.cost` that
+  OpenRouter reports and cached-token details. The prompt count includes cached tokens
+  there, so they are subtracted to get uncached `input_tokens`. A usage block in the
+  Anthropic Messages shape (`cache_read_input_tokens`) is read as is. The time comes from
+  `created`, `created_at`, `ts` or `timestamp`.
 - `csv`: a header with ledger field names, plus common aliases (`timestamp`, `tokens_in`,
-  `cost_usd`, ...). Lines without a `row_id` get a stable hash of their content.
+  `cost_usd`, ...). Lines without a `row_id` get a stable hash of their content (with
+  `#2`, `#3` for identical lines in the same file), so re-importing a file adds nothing.
 
 ### Sync
 
 Each machine publishes its ledger to its own branch, `usage/<install>`, in a shared repo.
-The branch holds just `rows.jsonl` and `moments.jsonl`. Only one machine writes each branch,
-so there are no merge conflicts by design. `pull` fetches every `usage/*` branch, and every
+The branch holds just `rows.jsonl` and `moments.jsonl`. Each machine writes only its own
+branch, so there are no merge conflicts. `pull` fetches every `usage/*` branch, and every
 reader merges rows by `row_id`.
+
+Publishing replaces the branch's content with this machine's ledger, so `publish` refuses
+when another machine may be using the same install name: when the branch moved on the
+remote since this state directory last published it, or when this state directory has
+never published it and the branch holds rows or moments this machine does not have. A
+state directory restored from a backup, or rebuilt by re-importing the same sources,
+holds everything and simply carries on. `--force` overrides both checks.
 
 Git work happens in a private bare cache inside the state directory, using plumbing
 commands, so your own checkouts are never touched. A commit is made only when the
@@ -191,13 +210,25 @@ content changed.
   tree, so usage data is never committed by accident. Files are created owner-only.
 - A built-in redactor runs on every record before it is stored. Free-text fields (job
   names, notes, refs) get API-key-like strings, bearer tokens, JWTs and private key blocks
-  replaced with `[redacted]`. Ids that would be redacted (`row_id`, `session`, `parent`)
-  are replaced by a stable hash instead, so different sessions stay distinct and
-  parent links still match. It is a safety net, not a guarantee.
+  replaced with `[redacted]`, plus any run of 32 or more characters that mixes upper
+  case, lower case and digits. Ids that would be redacted (`row_id`, `session`, `parent`)
+  are replaced by a stable hash instead, so different sessions stay distinct and parent
+  links still match. It is a safety net, not a guarantee, and it has a deliberate blind
+  spot: a bare hex or lower-case-only string (a 40-character hex token, an unprefixed
+  hex API key) passes, because it looks exactly like the git shas, UUIDs and session ids
+  that fill usage data. The other way round, a long mixed-case job name can be redacted
+  even though it is harmless. `provider` and `model` only get the explicit shapes, so
+  real model ids survive. Keep secrets out of the fields rather than relying on this.
 - Commits are authored as `usage-ledger <install>` with a placeholder address unless you
   set `GIT_AUTHOR_*`, so no personal identity reaches the shared repo by default.
 - Everyone who can read the shared repo can read every machine's usage. Rows carry counts,
   names and ids, never prompts or responses.
+- Nothing is signed or authenticated. The `install` on a row and the branch it sits on
+  are whatever the publisher said, and anyone who can push to the shared repo can write
+  any branch. Because readers merge by `row_id` across branches (the newest copy wins),
+  a pusher can also replace another machine's row by reusing its id. The publish checks
+  above catch honest name clashes, not a hostile writer. Use a repo that only machines
+  you trust can push to; git history still holds every earlier version.
 - There is no network access apart from the git remote you configure.
 
 ## Compared with other tools
@@ -205,12 +236,12 @@ content changed.
 - **[Langfuse](https://langfuse.com)** and **[Helicone](https://www.helicone.ai)** are full
   LLM observability platforms with tracing, prompt management, evaluations and dashboards.
   Self-hosting them means running several services (for example Postgres and ClickHouse,
-  and for Langfuse also Redis and object storage). If you want those features, use them. This tool only does usage and cost, and
-  needs nothing but git.
+  and for Langfuse also Redis and object storage). If you want those features, use them.
+  This tool only does usage and cost, and needs nothing but git.
 - **[ccusage](https://github.com/ryoppippi/ccusage)** is an excellent reader of Claude
   Code's local transcripts on one machine, with good reports. It could be an input source
-  here: its JSON reports can be turned into CSV rows for `usage-ledger import csv`. This tool adds the
-  multi-machine, multi-provider and work-moment side.
+  here: its JSON reports can be turned into CSV rows for `usage-ledger import csv`. This
+  tool adds the multi-machine, multi-provider and work-moment side.
 - **Claude Code's OpenTelemetry export** is a cleaner source than transcripts for headless
   or managed runs, because it emits token and cost metrics directly. A small OTel collector
   step that writes rows in this format would be a good fit.
@@ -222,11 +253,11 @@ content changed.
 - Costs are only as good as their source. `subscription` figures are estimates.
 - Reconcile assumes the balance and the filtered rows describe the same account; choose
   `--provider` or `--cost-basis` to make that true.
-- The redactor catches common secret shapes only.
-- Install names must be unique per machine. If a branch moved on the remote since this
-  machine last published it, `publish` stops and says so instead of replacing the other
-  machine's rows (`--force` overrides). A brand-new state directory cannot tell, so pick
-  names with care.
+- The redactor catches common secret shapes only, and lets bare hex and lower-case
+  tokens through (see the trust model).
+- Install names must be unique per machine. `publish` catches a clash in the cases
+  described under Sync, but two machines that each hold the same rows (say, both imported
+  one shared export) cannot be told apart, so pick names with care.
 - Published branches grow by one small commit per change. Prune or squash history if that
   ever matters to you.
 

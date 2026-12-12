@@ -13,6 +13,7 @@ First version.
 - Optional user-supplied price table for rows with no reported cost.
 - Adapters for Claude Code transcripts, OpenAI / OpenRouter style `usage` objects and CSV.
 - Built-in redactor for free-text fields; secret-looking ids are hashed.
-- Git sync: one `usage/<install>` branch per machine, merged by `row_id` on read.
+- Git sync: one `usage/<install>` branch per machine, merged by `row_id` on read, with a
+  publish check that refuses to replace another machine's rows under a reused name.
 - `usage-ledger` CLI: `init`, `record`, `moment`, `import`, `publish`, `pull`, `rollup`,
   `reconcile`.
