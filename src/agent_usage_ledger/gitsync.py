@@ -30,8 +30,22 @@ _INSTALL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 
 
+#: Variables that would point git at another repository, object store or ref namespace,
+#: for example when this runs inside a git hook. The private cache must not inherit them.
+_REPO_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                       "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+                       "GIT_QUARANTINE_PATH"})
+
+
 class SyncError(RuntimeError):
     pass
+
+
+def _check_remote(remote: str) -> None:
+    if not remote:
+        raise SyncError("no remote: pass --remote or save one with `usage-ledger init`")
+    if remote.startswith("-"):
+        raise SyncError(f"bad remote {remote!r}: a remote cannot start with '-'")
 
 
 def valid_install(name: str) -> bool:
@@ -40,7 +54,8 @@ def valid_install(name: str) -> bool:
 
 def _git(repo: Path, *args: str, stdin: str | None = None, env: dict | None = None,
          check: bool = True) -> str:
-    full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
+    full_env = {k: v for k, v in os.environ.items() if k not in _REPO_ENV}
+    full_env.update({"GIT_TERMINAL_PROMPT": "0", **(env or {})})
     try:
         proc = subprocess.run(["git", "--git-dir", str(repo), *args], capture_output=True,
                               input=(stdin or "").encode("utf-8"), env=full_env, timeout=120)
@@ -69,26 +84,36 @@ def publish(state: Path, install: str, remote: str, force: bool = False) -> dict
     """Commit this machine's ledger to ``usage/<install>`` on ``remote`` and push it.
     A commit is made only when the content changed. Returns a small status dict.
 
-    If the branch moved on the remote since this state directory last published it,
-    another machine is probably using the same install name, and publishing would
-    replace its rows; that raises SyncError unless ``force`` is set."""
+    Publishing replaces the branch's content, so it refuses (SyncError) unless ``force``
+    is set when another machine may be using the same install name: the branch moved on
+    the remote since this state directory last published it, or this state directory has
+    never published it and the remote holds rows or moments it does not have."""
     if not valid_install(install):
         raise SyncError(f"bad install name {install!r}: use letters, digits, '.', '_', '-'")
-    if not remote:
-        raise SyncError("no remote: pass --remote or save one with `usage-ledger init`")
+    _check_remote(remote)
     repo = cache_repo(state)
     branch = BRANCH_PREFIX + install
     tracking = TRACKING + branch
     # Chain on whatever this install last published. A missing branch is fine.
-    _git(repo, "fetch", "-q", remote, f"+refs/heads/{branch}:{tracking}", check=False)
+    _git(repo, "fetch", "-q", "--", remote, f"+refs/heads/{branch}:{tracking}",
+         check=False)
     parent = _git(repo, "rev-parse", "--verify", "-q", tracking, check=False)
     mine = _git(repo, "rev-parse", "--verify", "-q", PUBLISHED + install, check=False)
-    if mine and parent and parent != mine and not force:
-        raise SyncError(f"{branch} changed on the remote since this machine last published "
-                        f"it; another machine may be using the install name {install!r}. "
-                        "Pick a unique name, or publish with --force to replace it")
-
     rows, moments = dedupe(read_rows(state)), dedupe_moments(read_moments(state))
+    if parent and parent != mine and not force:
+        if mine:
+            raise SyncError(f"{branch} changed on the remote since this machine last "
+                            "published it; another machine may be using the install name "
+                            f"{install!r}. Pick a unique name, or publish with --force to "
+                            "replace it")
+        if not _covers(repo, tracking, rows, moments):
+            raise SyncError(f"{branch} already exists on the remote and this state directory "
+                            "has never published it, and the remote holds rows this machine "
+                            f"does not have. Another machine may be using the install name "
+                            f"{install!r}. Pick a unique name, or, if this really is that "
+                            "machine with a rebuilt state directory, publish with --force "
+                            "to replace the remote rows")
+
     blobs = {}
     for name, items in (("moments.jsonl", moments), ("rows.jsonl", rows)):
         sha = _git(repo, "hash-object", "-w", "--stdin", stdin=_jsonl(items))
@@ -112,7 +137,7 @@ def publish(state: Path, install: str, remote: str, force: bool = False) -> dict
         args += ["-p", parent]
     commit = _git(repo, *args, env=env)
     try:
-        _git(repo, "push", "-q", remote, f"{commit}:refs/heads/{branch}")
+        _git(repo, "push", "-q", "--", remote, f"{commit}:refs/heads/{branch}")
     except SyncError as exc:
         if "rejected" in str(exc) or "fetch first" in str(exc):
             raise SyncError(f"{exc} (is another machine publishing as {install!r}?)") from exc
@@ -122,13 +147,23 @@ def publish(state: Path, install: str, remote: str, force: bool = False) -> dict
     return {**status, "commit": commit, "changed": True}
 
 
+def _covers(repo: Path, ref: str, rows: list[dict], moments: list[dict]) -> bool:
+    """Does the local ledger already hold every row and moment id on ``ref``? Then
+    publishing over it loses nothing (for example, a state directory restored from a
+    backup or rebuilt by re-importing the same sources)."""
+    have_rows = {r["row_id"] for r in rows}
+    have_moments = {m["moment_id"] for m in moments}
+    return ({r["row_id"] for r in dedupe(_show(repo, ref, "rows.jsonl"))} <= have_rows
+            and {m["moment_id"] for m in dedupe_moments(_show(repo, ref, "moments.jsonl"))}
+            <= have_moments)
+
+
 def pull(state: Path, remote: str) -> list[str]:
     """Fetch every ``usage/*`` branch from ``remote`` into the cache. Returns the
     install names now available."""
-    if not remote:
-        raise SyncError("no remote: pass --remote or save one with `usage-ledger init`")
+    _check_remote(remote)
     repo = cache_repo(state)
-    _git(repo, "fetch", "-q", "--prune", remote,
+    _git(repo, "fetch", "-q", "--prune", "--", remote,
          f"+refs/heads/{BRANCH_PREFIX}*:{TRACKING}{BRANCH_PREFIX}*")
     return installs(state)
 

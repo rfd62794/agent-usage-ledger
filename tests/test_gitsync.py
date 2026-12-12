@@ -63,12 +63,15 @@ def test_publish_is_a_no_op_when_nothing_changed_and_chains_otherwise(tmp_path, 
     assert parent == first["commit"]
 
 
-def test_a_fresh_state_dir_chains_on_the_published_tip(tmp_path, remote):
+def test_a_rebuilt_state_dir_that_holds_everything_chains_on_the_published_tip(tmp_path,
+                                                                              remote):
     a = machine(tmp_path, "a")
     store.record_rows(a, [row("a1")])
+    store.record_moments(a, [{"ts": "2026-03-02T10:00:00Z", "kind": "merge"}])
     first = gitsync.publish(a, "machine-a", remote)
     rebuilt = machine(tmp_path, "a-rebuilt")
     store.record_rows(rebuilt, [row("a1"), row("a2")])
+    store.record_moments(rebuilt, [{"ts": "2026-03-02T10:00:00Z", "kind": "merge"}])
     second = gitsync.publish(rebuilt, "machine-a", remote)
     assert git("--git-dir", remote, "rev-parse", f"{second['commit']}^") == first["commit"]
 
@@ -84,30 +87,58 @@ def test_commits_use_a_neutral_identity_by_default(tmp_path, remote, monkeypatch
     assert who == "usage-ledger machine-a <usage-ledger@invalid>"
 
 
-def test_a_second_machine_using_the_same_install_name_is_caught(tmp_path, remote):
+def test_a_fresh_machine_reusing_a_published_name_is_refused(tmp_path, remote):
+    a = machine(tmp_path, "a")
+    store.record_rows(a, [row("a1", cost=1.0)])
+    first = gitsync.publish(a, "machine-a", remote)
+    clash = machine(tmp_path, "clash")
+    store.record_rows(clash, [row("x1")])
+    with pytest.raises(gitsync.SyncError, match="install name"):
+        gitsync.publish(clash, "machine-a", remote)
+    # The other machine's rows are still what the branch holds.
+    assert git("--git-dir", remote, "rev-parse", "usage/machine-a") == first["commit"]
+    # A pull first does not make the clash look like this machine's own branch.
+    gitsync.pull(clash, remote)
+    with pytest.raises(gitsync.SyncError, match="install name"):
+        gitsync.publish(clash, "machine-a", remote)
+    # Missing moments count too, not just rows.
+    store.record_rows(clash, [row("a1", cost=1.0)])
+    store.record_moments(a, [{"ts": "2026-03-02T10:00:00Z", "kind": "merge"}])
+    gitsync.publish(a, "machine-a", remote)
+    with pytest.raises(gitsync.SyncError, match="install name"):
+        gitsync.publish(clash, "machine-a", remote)
+    assert gitsync.publish(clash, "machine-a", remote, force=True)["changed"]
+
+
+def test_a_branch_that_moved_since_this_machine_published_is_refused(tmp_path, remote):
     a = machine(tmp_path, "a")
     store.record_rows(a, [row("a1")])
     gitsync.publish(a, "machine-a", remote)
     clash = machine(tmp_path, "clash")
-    store.record_rows(clash, [row("x1")])
-    gitsync.publish(clash, "machine-a", remote)   # a fresh state dir chains on the tip
+    store.record_rows(clash, [row("a1"), row("x1")])   # holds everything, so it may chain
+    gitsync.publish(clash, "machine-a", remote)
     store.record_rows(a, [row("a2")])
+    with pytest.raises(gitsync.SyncError, match="install name"):
+        gitsync.publish(a, "machine-a", remote)
+    gitsync.pull(a, remote)                              # pulling does not hide it
     with pytest.raises(gitsync.SyncError, match="install name"):
         gitsync.publish(a, "machine-a", remote)
     assert gitsync.publish(a, "machine-a", remote, force=True)["changed"]
 
 
-def test_pulling_does_not_hide_a_name_clash(tmp_path, remote):
+def test_git_location_variables_from_a_hook_do_not_leak_in(tmp_path, remote, monkeypatch):
+    elsewhere = tmp_path / "elsewhere.git"
+    git("init", "-q", "--bare", str(elsewhere))
+    monkeypatch.setenv("GIT_DIR", str(elsewhere))
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(elsewhere / "objects"))
     a = machine(tmp_path, "a")
     store.record_rows(a, [row("a1")])
-    gitsync.publish(a, "machine-a", remote)
-    clash = machine(tmp_path, "clash")
-    store.record_rows(clash, [row("x1")])
-    gitsync.publish(clash, "machine-a", remote)
-    gitsync.pull(a, remote)
-    store.record_rows(a, [row("a2")])
-    with pytest.raises(gitsync.SyncError):
-        gitsync.publish(a, "machine-a", remote)
+    assert gitsync.publish(a, "machine-a", remote)["changed"]
+    monkeypatch.delenv("GIT_DIR")
+    monkeypatch.delenv("GIT_OBJECT_DIRECTORY")
+    assert git("--git-dir", str(elsewhere), "for-each-ref") == ""
+    assert git("--git-dir", remote, "ls-tree", "--name-only", "usage/machine-a").split() == [
+        "moments.jsonl", "rows.jsonl"]
 
 
 @pytest.mark.parametrize("name", ["", "../x", "a b", "-flag", "x.lock", "usage/x"])
@@ -120,6 +151,8 @@ def test_missing_or_unreachable_remote_is_a_clear_error(tmp_path):
     a = machine(tmp_path, "a")
     with pytest.raises(gitsync.SyncError):
         gitsync.publish(a, "machine-a", "")
+    with pytest.raises(gitsync.SyncError, match="cannot start"):
+        gitsync.publish(a, "machine-a", "--upload-pack=touch x")
     with pytest.raises(gitsync.SyncError):
         gitsync.pull(a, str(tmp_path / "does-not-exist.git"))
 

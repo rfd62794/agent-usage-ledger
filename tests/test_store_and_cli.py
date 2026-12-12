@@ -38,6 +38,15 @@ def test_record_skips_identical_copies_and_keeps_files_private(tmp_path):
         assert stat.S_IMODE(s.stat().st_mode) == 0o700
 
 
+def test_a_torn_last_line_costs_only_itself(tmp_path):
+    s = store.open_state(tmp_path / "s")
+    store.record_rows(s, [{"row_id": "a", "ts": "2026-03-02T10:00:00Z"}])
+    with open(s / "rows.jsonl", "a", encoding="utf-8") as handle:
+        handle.write('{"row_id": "torn", "ts": "2026-03')      # a crash mid-write
+    store.record_rows(s, [{"row_id": "b", "ts": "2026-03-02T10:00:00Z"}])
+    assert [r["row_id"] for r in store.read_rows(s)] == ["a", "b"]
+
+
 def test_state_dir_inside_a_git_checkout_is_refused(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path / "repo")], check=True)
     with pytest.raises(store.StateDirError):

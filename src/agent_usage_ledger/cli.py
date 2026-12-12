@@ -232,7 +232,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--remote", default="")
     s.add_argument("--install", default="")
     s.add_argument("--force", action="store_true",
-                   help="publish even if the branch moved on the remote (name clash)")
+                   help="publish even if another machine may be using this install "
+                        "name; replaces the branch's rows")
 
     s = sub.add_parser("pull", parents=[common], help="fetch every machine's ledger branch")
     s.add_argument("--remote", default="")

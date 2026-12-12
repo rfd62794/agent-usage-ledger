@@ -76,10 +76,26 @@ def read_jsonl(path: Path) -> list[dict]:
 
 
 def _append(path: Path, records: list[dict]) -> None:
+    """Append records as JSON lines with one ``write`` on an O_APPEND descriptor, so two
+    processes recording at once (say, hooks from two agents) do not interleave halves of
+    their lines. If the file ends in a torn line (a crash mid-write), a newline is written
+    first so the torn line costs only itself, not the next record too."""
     if not records:
         return
-    with open(path, "a", encoding="utf-8", newline="\n") as handle:
-        handle.writelines(json.dumps(r, sort_keys=True) + "\n" for r in records)
+    payload = "".join(json.dumps(r, sort_keys=True) + "\n" for r in records).encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        size = os.fstat(fd).st_size
+        if size:
+            with open(path, "rb") as handle:
+                handle.seek(size - 1)
+                if handle.read(1) != b"\n":
+                    payload = b"\n" + payload
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
     _private(path)
 
 
