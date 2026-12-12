@@ -9,18 +9,18 @@ FIX = Path(__file__).parent / "fixtures"
 def test_claude_code_transcript_rows_dedupe_and_subagents():
     text = (FIX / "claude_code_session.jsonl").read_text()
     rows = claude_code_rows(text, install="machine-a", job="parser", cost_basis="subscription")
-    assert len(rows) == 5                     # duplicate block line kept, synthetic and junk not
+    assert len(rows) == 6                     # duplicate lines kept, synthetic and junk not
     unique = dedupe(rows)
-    assert len(unique) == 4                   # msg_1 written twice counts once
+    assert len(unique) == 4                   # msg_1 per block and msg_2 resumed: once each
     by_id = {r["row_id"]: r for r in unique}
-    first = by_id["cc:msg_1:req_1"]
+    first = by_id["cc:msg_1"]
     assert first["input_tokens"] == 120 and first["cache_write_tokens"] == 2000
     assert first["kind"] == "session" and first["session"] == "sess-main-1"
     assert first["cost"] is None and first["cost_basis"] == "subscription"
-    sub = by_id["cc:msg_3:req_3"]
+    sub = by_id["cc:msg_3"]
     assert sub["kind"] == "subagent" and sub["parent"] == "sess-main-1"
     assert sub["session"] == "sess-main-1:agent-7f3a" and sub["model"] == "example-small-1"
-    reported = by_id["cc:msg_4:req_4"]
+    reported = by_id["cc:msg_4"]
     assert reported["cost"] == 0.0125 and reported["cost_basis"] == "reported"
     assert all(r["install"] == "machine-a" and r["provider"] == "anthropic" for r in unique)
 
@@ -45,15 +45,35 @@ def test_openai_style_usage_with_reported_cost_and_cache():
     rows = openai_rows((FIX / "openrouter_responses.jsonl").read_text(), provider="openrouter",
                        agent="builder-1")
     by_id = {r["row_id"]: r for r in rows}
-    assert set(by_id) == {"oa:gen-0001", "oa:gen-0002", "oa:resp_0003"}
+    assert set(by_id) == {"oa:gen-0001", "oa:gen-0002", "oa:resp_0003", "oa:resp_0006"}
     a = by_id["oa:gen-0001"]
     assert a["input_tokens"] == 400 and a["cache_read_tokens"] == 600
     assert a["output_tokens"] == 200 and a["cost"] == 0.0042 and a["cost_basis"] == "reported"
     assert a["provider"] == "openrouter" and a["ts"] == "2026-03-02T10:00:00Z"
     assert by_id["oa:gen-0002"]["cost"] == 0.0001
-    resp = by_id["oa:resp_0003"]
+    resp = by_id["oa:resp_0003"]                  # Responses API: time from created_at
+    assert resp["ts"] == "2026-03-02T12:30:00Z"
     assert resp["input_tokens"] == 300 and resp["cache_read_tokens"] == 100
     assert resp["cost"] is None and resp["cost_basis"] == "unknown"
+    event = by_id["oa:resp_0006"]                 # a streamed response.completed event
+    assert event["input_tokens"] == 500 and event["cache_read_tokens"] == 1500
+    assert event["output_tokens"] == 50 and event["ts"] == "2026-03-02T13:00:00Z"
+
+
+def test_token_arithmetic_never_counts_cached_input_twice():
+    chat = {"id": "c", "created": 1772445600, "usage": {
+        "prompt_tokens": 1000, "completion_tokens": 10,
+        "prompt_tokens_details": {"cached_tokens": 700, "cache_write_tokens": 200}}}
+    anthropic_shape = {"id": "m", "ts": "2026-03-02T10:00:00Z", "usage": {
+        "input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 700,
+        "cache_creation_input_tokens": 200}}
+    for obj in (chat, anthropic_shape):
+        (r,) = openai_rows([obj])
+        assert (r["input_tokens"], r["cache_read_tokens"], r["cache_write_tokens"]) == (
+            100, 700, 200), obj["id"]
+    odd = {"id": "o", "created": 1772445600,
+           "usage": {"prompt_tokens": 5, "prompt_tokens_details": {"cached_tokens": 9}}}
+    assert openai_rows([odd])[0]["input_tokens"] == 0          # bad data clamps, never < 0
 
 
 def test_openai_upstream_provider_is_used_when_none_is_given():
@@ -79,6 +99,15 @@ def test_generic_csv_with_aliases_defaults_and_stable_ids():
     again = csv_rows(text, install="machine-b")
     assert [r["row_id"] for r in again] == [r["row_id"] for r in rows]
     assert len(dedupe(rows + again)) == 2
+
+
+def test_identical_csv_lines_are_two_slices_but_a_reimport_is_not():
+    text = ("ts,model,input_tokens,cost\n"
+            "2026-03-02T10:00:00Z,m,100,0.10\n"
+            "2026-03-02T10:00:00Z,m,100,0.10\n")
+    rows = csv_rows(text)
+    assert len(dedupe(rows)) == 2
+    assert len(dedupe(rows + csv_rows(text))) == 2
 
 
 def test_csv_with_a_credential_column_is_refused():

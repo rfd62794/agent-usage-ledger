@@ -63,7 +63,7 @@ def test_cli_end_to_end(state, tmp_path, capsys):
     assert run(capsys, "init", "--install", "machine-a")[0] == 0
     code, out, _ = run(capsys, "import", "claude-code", str(FIX / "claude_code_session.jsonl"),
                        "--job", "parser", "--cost-basis", "subscription")
-    assert code == 0 and "parsed 5" in out
+    assert code == 0 and "parsed 6" in out
     code, out, _ = run(capsys, "import", "openai", str(FIX / "openrouter_responses.jsonl"),
                        "--provider", "openrouter", "--agent", "builder-1")
     assert code == 0

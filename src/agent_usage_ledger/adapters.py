@@ -72,9 +72,11 @@ def claude_code_rows(lines, install: str = "", agent: str = "claude-code", job: 
                      cost_basis: str = "") -> list[dict]:
     """Rows from Claude Code transcript lines.
 
-    Claude Code writes one line per content block, so the same message (same
-    ``message.id`` and ``requestId``) can appear several times with the same usage; the
-    row_id is built from those two ids, so the ledger's dedupe counts it once. A line
+    Claude Code writes one line per content block, so the same message can appear several
+    times, and a resumed session copies earlier messages into its new file. The row_id is
+    built from ``message.id`` alone (one id per API response, with or without a
+    ``requestId`` on that copy), so the ledger's dedupe counts each message once and keeps
+    its newest copy, which has the final usage. A line
     with ``isSidechain`` or an ``agentId`` is a subagent: its session is
     ``<session>:agent-<id>`` and its parent is the main session. ``costUSD``, when a
     transcript carries it, is kept as a reported cost; otherwise cost is left unknown
@@ -94,9 +96,7 @@ def claude_code_rows(lines, install: str = "", agent: str = "claude-code", job: 
         sub = bool(e.get("isSidechain")) or bool(agent_id)
         own = f"{session}:agent-{agent_id or 'sidechain'}" if sub and session else session
         msg_id = str(msg.get("id") or "")
-        req_id = str(e.get("requestId") or "")
-        row_id = (f"cc:{msg_id}:{req_id}" if msg_id
-                  else f"cc:{e.get('uuid') or _digest(e)}")
+        row_id = f"cc:{msg_id}" if msg_id else f"cc:{e.get('uuid') or _digest(e)}"
         cost = as_money(e.get("costUSD"))
         row = normalize_row(_with_defaults({
             "row_id": row_id, "ts": e.get("timestamp"), "source": "claude-code",
@@ -122,34 +122,48 @@ def openai_rows(objects, install: str = "", agent: str = "", job: str = "",
 
     Handles Chat Completions (``prompt_tokens``, ``completion_tokens``,
     ``prompt_tokens_details.cached_tokens``) and Responses (``input_tokens``,
-    ``output_tokens``, ``input_tokens_details.cached_tokens``) shapes. ``usage.cost`` (as
-    OpenRouter reports it) is kept as a reported cost. The time comes from ``created``
-    (epoch seconds) or a ``ts`` / ``timestamp`` field; an object with neither is skipped.
-    ``provider`` names who you pay (for example ``openrouter``) and wins over the
-    object's own upstream ``provider`` field.
+    ``output_tokens``, ``input_tokens_details.cached_tokens``) shapes, including a
+    streamed ``response.completed`` event that wraps the response. In both, the prompt
+    count *includes* cached tokens (and any reported cache writes), so they are taken
+    off to get uncached ``input_tokens``. A usage block in the Anthropic Messages shape
+    (``cache_read_input_tokens`` / ``cache_creation_input_tokens``) already excludes them,
+    so nothing is taken off there. ``usage.cost`` (as OpenRouter reports it) is kept as a
+    reported cost. The time comes from ``created`` or ``created_at`` (epoch seconds or
+    ISO) or a ``ts`` / ``timestamp`` field; an object with none is skipped. ``provider``
+    names who you pay (for example ``openrouter``) and wins over the object's own upstream
+    ``provider`` field.
     """
     out = []
     for obj in read_records(objects):
+        if not isinstance(obj.get("usage"), dict) and isinstance(obj.get("response"), dict):
+            obj = obj["response"]                 # {"type": "response.completed", ...}
         usage = obj.get("usage")
         if not isinstance(usage, dict):
             continue
-        details = (usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-                   or {})
-        details = details if isinstance(details, dict) else {}
-        cached = as_count(details.get("cached_tokens"))
-        written = as_count(details.get("cache_write_tokens")
-                           or details.get("cache_creation_tokens"))
-        prompt = as_count(usage.get("prompt_tokens", usage.get("input_tokens")))
+        if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+            cached = as_count(usage.get("cache_read_input_tokens"))
+            written = as_count(usage.get("cache_creation_input_tokens"))
+            uncached = as_count(usage.get("input_tokens"))
+        else:
+            details = (usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+                       or {})
+            details = details if isinstance(details, dict) else {}
+            cached = as_count(details.get("cached_tokens"))
+            written = as_count(details.get("cache_write_tokens")
+                               or details.get("cache_creation_tokens"))
+            prompt = as_count(usage.get("prompt_tokens", usage.get("input_tokens")))
+            uncached = max(0, prompt - cached - written)
         completion = as_count(usage.get("completion_tokens", usage.get("output_tokens")))
         cost = as_money(usage.get("cost"))
         upstream = obj.get("provider")
         rid = str(obj.get("id") or "") or _digest(obj)
         row = normalize_row(_with_defaults({
-            "row_id": f"oa:{rid}", "ts": obj.get("created") or obj.get("ts")
-            or obj.get("timestamp"), "source": "openai-usage", "kind": "api_call",
+            "row_id": f"oa:{rid}", "ts": obj.get("created") or obj.get("created_at")
+            or obj.get("ts") or obj.get("timestamp"), "source": "openai-usage",
+            "kind": "api_call",
             "provider": provider or (upstream if isinstance(upstream, str) else ""),
             "model": obj.get("model"),
-            "input_tokens": max(0, prompt - cached - written), "output_tokens": completion,
+            "input_tokens": uncached, "output_tokens": completion,
             "cache_read_tokens": cached, "cache_write_tokens": written, "calls": 1,
             "cost": cost, "cost_basis": "reported" if cost is not None else "unknown",
         }, {"install": install, "agent": agent, "job": job}))
@@ -174,8 +188,11 @@ def csv_rows(text: str, install: str = "", agent: str = "", job: str = "",
              provider: str = "") -> list[dict]:
     """Rows from CSV text whose header uses ledger field names (or the aliases above).
     A line with no ``row_id`` gets one from a hash of its content, so importing the same
-    file twice does not double count. Lines with no readable time are skipped."""
+    file twice does not double count; a second identical line in the same file gets the
+    hash plus ``#2`` (and so on), so two genuinely identical slices are not merged into
+    one. Lines with no readable time are skipped."""
     out = []
+    seen: dict[str, int] = {}
     for rec in csv.DictReader(io.StringIO(text or "")):
         raw = {}
         for k, v in rec.items():
@@ -184,7 +201,9 @@ def csv_rows(text: str, install: str = "", agent: str = "", job: str = "",
             key = str(k).strip().lower()
             raw[_ALIASES.get(key, key)] = v.strip() if isinstance(v, str) else v
         if not raw.get("row_id"):
-            raw["row_id"] = "csv:" + _digest({k: raw[k] for k in sorted(raw)})
+            digest = _digest({k: raw[k] for k in sorted(raw)})
+            seen[digest] = seen.get(digest, 0) + 1
+            raw["row_id"] = f"csv:{digest}" + (f"#{seen[digest]}" if seen[digest] > 1 else "")
         raw.setdefault("source", "csv")
         row = normalize_row(_with_defaults(raw, {"install": install, "agent": agent,
                                                  "job": job, "provider": provider}))
