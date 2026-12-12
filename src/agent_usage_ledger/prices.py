@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,7 +36,7 @@ def _price(value) -> float | None:
         out = float(value)
     except (TypeError, ValueError):
         return None
-    return out if out >= 0 else None
+    return out if math.isfinite(out) and out >= 0 else None
 
 
 @dataclass
@@ -81,9 +82,14 @@ class PriceTable:
         return best
 
     def cost(self, row: dict) -> float | None:
-        """Dollars for ``row``'s tokens, or None when no entry matches its model."""
+        """Dollars for ``row``'s tokens, or None when no entry matches its model or the
+        row records use with no tokens (calls or minutes only), which a token price
+        cannot measure: unknown, not $0."""
         e = self.match(str(row.get("provider") or ""), str(row.get("model") or ""))
         if e is None:
+            return None
+        if not any(row.get(f) for f in PRICE_FIELDS) and (row.get("calls")
+                                                            or row.get("minutes")):
             return None
         total = 0.0
         for count_field, price_field in PRICE_FIELDS.items():

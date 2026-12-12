@@ -33,6 +33,9 @@ MOMENT_KINDS = ("job_start", "job_end", "test_run", "review", "merge", "pr_open"
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 TEXT_FIELDS = ("install", "agent", "kind", "job", "provider", "model", "source", "note")
+#: Names, not prose: only the explicit secret shapes are redacted here, not the "long
+#: mixed-case run" heuristic, which would eat real model ids such as "Org/Model-8x22B-...".
+NAME_FIELDS = ("provider", "model")
 MOMENT_TEXT_FIELDS = ("install", "actor", "job", "ref", "note")
 
 #: Fields a rollup can group by: every text and id field, plus derived ones.
@@ -127,7 +130,7 @@ def normalize_row(raw) -> dict | None:
     for f in ("session", "parent"):
         row[f] = safe_id(_text(raw.get(f)))
     for f in TEXT_FIELDS:
-        row[f] = redact_text(_text(raw.get(f)))
+        row[f] = redact_text(_text(raw.get(f)), opaque=f not in NAME_FIELDS)
     row["kind"] = row["kind"].lower() or "other"
     for f in TOKEN_FIELDS:
         row[f] = as_count(raw.get(f))
@@ -323,7 +326,7 @@ def rollup(rows, by=("agent",), since: datetime | None = None,
     (optionally) priced before grouping. Each group carries rows, calls, the four token
     counts, minutes, cost, ``unpriced`` (rows with no cost, which add nothing to it) and
     a ``by_basis`` split, because a billed dollar and a subscription estimate are not the
-    same money.
+    same money. ``cost`` is None, not 0, when no row in the group has a cost.
     """
     by = tuple(by)
     for key in by:
@@ -341,7 +344,8 @@ def rollup(rows, by=("agent",), since: datetime | None = None,
         if g is None:
             g = groups[key] = {**dict(zip(by, key, strict=True)), "rows": 0, "calls": 0,
                                **dict.fromkeys(TOKEN_FIELDS, 0), "minutes": 0.0,
-                               "cost": 0.0, "unpriced": 0, "by_basis": defaultdict(float)}
+                               "cost": 0.0, "priced": 0, "unpriced": 0,
+                               "by_basis": defaultdict(float)}
         g["rows"] += 1
         g["calls"] += r["calls"]
         for f in TOKEN_FIELDS:
@@ -350,15 +354,16 @@ def rollup(rows, by=("agent",), since: datetime | None = None,
         if r["cost"] is None:
             g["unpriced"] += 1
         else:
+            g["priced"] += 1
             g["cost"] += r["cost"]
             g["by_basis"][r["cost_basis"]] += r["cost"]
     out = []
     for g in groups.values():
-        g["cost"] = round(g["cost"], 6)
+        g["cost"] = round(g["cost"], 6) if g.pop("priced") else None
         g["minutes"] = round(g["minutes"], 2)
         g["by_basis"] = {k: round(v, 6) for k, v in sorted(g["by_basis"].items())}
         out.append(g)
-    out.sort(key=lambda g: (-g["cost"], -sum(g[f] for f in TOKEN_FIELDS)))
+    out.sort(key=lambda g: (-(g["cost"] or 0.0), -sum(g[f] for f in TOKEN_FIELDS)))
     return out
 
 
@@ -373,9 +378,13 @@ def human(n: float) -> str:
     return str(int(n))
 
 
-def money(x: float) -> str:
-    """Dollars. Amounts under $1 that cents would round get four decimals, so small
-    costs do not read as zero."""
+def money(x: float | None) -> str:
+    """Dollars, or ``-`` when unknown. Amounts under $1 that cents would round get four
+    decimals, so small costs do not read as zero."""
+    if x is None:
+        return "-"
+    if x < 0:
+        return "-" + money(-x)
     return f"${x:.2f}" if abs(x) >= 1 or round(x, 2) == round(x, 6) else f"${x:.4f}"
 
 
@@ -408,9 +417,10 @@ def rollup_table(groups: list[dict], by) -> str:
                      human(g["input_tokens"]), human(g["output_tokens"]),
                      human(g["cache_read_tokens"]), human(g["cache_write_tokens"]),
                      f"{g['minutes']:.0f}", money(g["cost"]), str(g["unpriced"]), basis])
+    costs = [g["cost"] for g in groups if g["cost"] is not None]
     body.append(["TOTAL", *([""] * (len(by) - 1)), str(sum(g["rows"] for g in groups)),
                  *(human(sum(g[f] for g in groups)) for f in TOKEN_FIELDS),
                  f"{sum(g['minutes'] for g in groups):.0f}",
-                 money(sum(g["cost"] for g in groups)),
+                 money(sum(costs)) if costs else "-",
                  str(sum(g["unpriced"] for g in groups)), ""])
     return render_table(headers, body, align="l" * len(by) + "r" * 8 + "l")

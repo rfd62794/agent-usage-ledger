@@ -9,6 +9,12 @@ same hash, so parent/child links survive.
 This is a safety net for honest mistakes, not a guarantee. It catches the common shapes
 (provider API keys, bearer tokens, JWTs, private key blocks, long random strings); it
 cannot know about every secret format.
+
+The trade-off, on purpose: a bare run of hex or of lower-case letters and digits (a git
+sha, a UUID, a session id) is left alone, because those are everywhere in usage data and
+look exactly like an unprefixed hex API key or a 40-hex token. Such secrets pass. In the
+other direction, a long mixed-case run with digits in free text (a job name like
+"Refactor-AuthMiddleware2-Cleanup") is redacted even though it is harmless.
 """
 
 from __future__ import annotations
@@ -49,13 +55,17 @@ def _looks_random(s: str) -> bool:
             and any(c.isdigit() for c in s))
 
 
-def redact_text(text: str) -> str:
-    """``text`` with secret-looking substrings replaced by ``[redacted]``."""
+def redact_text(text: str, opaque: bool = True) -> str:
+    """``text`` with secret-looking substrings replaced by ``[redacted]``. ``opaque=False``
+    applies only the explicit shapes (prefixes, bearer, JWT, PEM, key=value), not the
+    long mixed-case heuristic; use it for names such as model ids."""
     if not text:
         return text
     out = text
     for pattern in _PATTERNS:
         out = pattern.sub(REDACTED, out)
+    if not opaque:
+        return out
     return _OPAQUE.sub(lambda m: REDACTED if _looks_random(m.group(0)) else m.group(0), out)
 
 

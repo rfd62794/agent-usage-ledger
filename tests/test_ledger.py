@@ -6,6 +6,7 @@ from agent_usage_ledger.ledger import (
     as_increments,
     dedupe,
     dedupe_moments,
+    money,
     normalize_moment,
     normalize_row,
     parse_ts,
@@ -185,7 +186,7 @@ def test_rollup_groups_windows_and_splits_by_basis():
     assert [g["model"] for g in groups] == ["m1", "m2"]
     m1, m2 = groups
     assert m1["cost"] == 3.0 and m1["by_basis"] == {"reported": 1.0, "subscription": 2.0}
-    assert m2["unpriced"] == 1 and m2["cost"] == 0.0
+    assert m2["unpriced"] == 1 and m2["cost"] is None        # unknown, never $0
     since = datetime(2026, 3, 3, tzinfo=UTC)
     assert rollup(rows, by=("model",), since=since)[0]["cost"] == 9.0
 
@@ -217,3 +218,28 @@ def test_rollup_table_renders_totals_and_empty_state():
     assert "alice" in text and "bob" in text and "TOTAL" in text
     assert "2.5M" in text and "$1.25" in text
     assert rollup_table([], ("agent",)) == "no usage rows in range"
+
+
+def test_a_group_with_no_cost_reads_as_unknown_not_zero():
+    groups = rollup([row(row_id="1", agent="bob", input_tokens=5),
+                     row(row_id="2", agent="alice", cost=0.0)])
+    by_agent = {g["agent"]: g for g in groups}
+    assert by_agent["bob"]["cost"] is None and by_agent["alice"]["cost"] == 0.0
+    lines = rollup_table(groups, ("agent",)).splitlines()
+    bob = next(line for line in lines if line.startswith("bob"))
+    assert "$" not in bob and " - " in bob
+    only_unknown = rollup_table(rollup([row(input_tokens=5)]), ("agent",)).splitlines()
+    assert only_unknown[-1].split()[-2:] == ["-", "1"]          # TOTAL cost, unpriced
+
+
+def test_money_formats_small_negative_and_unknown_amounts():
+    assert money(0.0042) == "$0.0042" and money(12.5) == "$12.50"
+    assert money(-0.25) == "-$0.25" and money(None) == "-"
+
+
+def test_model_ids_are_not_mangled_by_the_redactor_but_keys_still_are():
+    model = "someorg/Mixtral-8x22B-Instruct-v0.1"
+    r = normalize_row(row(model=model, provider="Vendor-Cloud", job=model))
+    assert r["model"] == model and r["provider"] == "Vendor-Cloud"
+    assert r["job"] != model                         # free text keeps the heuristic
+    assert normalize_row(row(model="sk-" + "Ab1" * 8))["model"] == "[redacted]"

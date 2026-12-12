@@ -40,6 +40,16 @@ def test_tokens_with_no_price_give_unknown_not_zero():
     assert t.cost({"model": "example-out-only", "output_tokens": 10}) == pytest.approx(2e-5)
 
 
+def test_use_without_tokens_is_unknown_and_bad_prices_are_ignored():
+    t = PriceTable.from_dict(TABLE)
+    assert t.cost({"model": "example-large-1", "calls": 1}) is None
+    assert t.cost({"model": "example-large-1", "minutes": 12.0}) is None
+    assert t.cost({"model": "example-large-1"}) == 0.0          # nothing used, nothing owed
+    inf = PriceTable.from_dict({"models": [{"model": "m", "input_mtok": "inf",
+                                            "output_mtok": 1.0}]})
+    assert inf.cost({"model": "m", "input_tokens": 5}) is None
+
+
 def test_dict_form_and_loading_from_a_file(tmp_path):
     p = tmp_path / "prices.json"
     p.write_text(json.dumps({"models": {"m": {"input_mtok": 1, "output_mtok": 2}}}))
