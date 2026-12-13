@@ -19,14 +19,29 @@ def quickstart() -> str:
     return re.search(r"```sh\n(.*?)```", section, re.DOTALL).group(1)
 
 
-@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("usage-ledger", path=str(BIN))
-                    is None, reason="needs bash and the installed usage-ledger script")
+def find_bash() -> str | None:
+    """bash on PATH, as a full path, or None. On Windows the System32 and
+    WindowsApps bash.exe are WSL launchers, which cannot run this; a bare
+    "bash" would reach System32 first whatever PATH says."""
+    found = shutil.which("bash")
+    if found and sys.platform == "win32":
+        parts = {part.lower() for part in Path(found).parts}
+        if parts & {"system32", "windowsapps"}:
+            return None
+    return found
+
+
+BASH = find_bash()
+
+
+@pytest.mark.skipif(BASH is None or shutil.which("usage-ledger", path=str(BIN)) is None,
+                    reason="needs bash (not WSL) and the installed usage-ledger script")
 def test_the_quickstart_runs_verbatim_and_shows_the_gap(tmp_path):
     env = {**os.environ, "PATH": f"{BIN}{os.pathsep}{os.environ.get('PATH', '')}",
            "TMPDIR": str(tmp_path)}
     env.pop("USAGE_LEDGER_INSTALL", None)
     env.pop("USAGE_LEDGER_REMOTE", None)
-    proc = subprocess.run(["bash", "-e", "-c", quickstart()], cwd=tmp_path, env=env,
+    proc = subprocess.run([BASH, "-e", "-c", quickstart()], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
     out = proc.stdout
